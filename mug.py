@@ -9,9 +9,9 @@ import itertools
 import os
 import sys
 from datetime import datetime
-from typing import Dict, List, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Set, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 BANNER = r"""
     ) ) )
@@ -45,11 +45,15 @@ LEET_MAP: Dict[str, List[str]] = {
     'z': ['2'],
 }
 
-SUFFIXES_SMALL  = ['1', '!', '123', '1234', '@123', '2024', '2025']
+CURRENT_YEAR = str(datetime.now().year)
+RECENT_YEARS = [str(y) for y in range(int(CURRENT_YEAR) - 4, int(CURRENT_YEAR) + 2)]
+_Y0, _Y1, _Y2 = (str(int(CURRENT_YEAR) - n) for n in range(3))  # this year and the two before
+
+SUFFIXES_SMALL  = ['1', '!', '123', '1234', '@123', _Y0, _Y1, _Y2]
 SUFFIXES_MEDIUM = SUFFIXES_SMALL + ['12', '12345', '#', '$', '!!', '!@#', '01', '007', '!123', '#123']
 SUFFIXES_LARGE  = SUFFIXES_MEDIUM + [
-    '1!', '2!', '@', '2020', '2021', '2022', '2023',
-    '@2024', '@2025', '!2024', '!2025', '123!', '1234!', '123@', '0', '00', '000',
+    '1!', '2!', '@', *RECENT_YEARS,
+    '@' + _Y0, '@' + _Y1, '@' + _Y2, '!' + _Y0, '!' + _Y1, '!' + _Y2, '123!', '1234!', '123@', '0', '00', '000',
 ]
 
 PREFIXES_SMALL  = ['']
@@ -60,8 +64,18 @@ SEPARATORS_SMALL  = ['', '_']
 SEPARATORS_MEDIUM = ['', '_', '-']
 SEPARATORS_LARGE  = ['', '_', '-', '@', '.']
 
-CURRENT_YEAR = str(datetime.now().year)
-RECENT_YEARS = [str(y) for y in range(int(CURRENT_YEAR) - 4, int(CURRENT_YEAR) + 2)]
+# What people choose when a policy asks for a capital, a digit and a symbol, likeliest first.
+LIKELY_PATTERNS = ['{w}{y}!', '{w}{y}', '{w}123!', '{w}1!', '{w}123', '{w}1', '{w}@{y}', '{w}@123', '{w}{p}!', '{w}{p}',
+                   '{w}!', '{w}#1', '{w}{yy}!', '{w}{yy}', '{w}@1', '{w}1234', '{w}12345', '{w}#{y}', '{w}_{y}', '{w}{f}', '{w}{f}!']
+SEASONS = ['Winter', 'Spring', 'Summer', 'Autumn', 'Fall']
+CLASSICS = ['Welcome', 'Password', 'Changeme', 'Admin', 'Letmein', 'Passw0rd', 'P@ssw0rd']
+
+# Secrets of applications: signing keys, tokens and passwords in configuration files.
+SECRET_WORDS = ['secret', 'key', 'secret-key', 'jwt-secret', 'dev-secret', 'dev-key', 'jwt', 'jwt-key', 'token', 'api-key', 'dev', 'prod',
+                'session-secret', 'app-secret', 'auth-secret', 'signing-key', 'super-secret',
+                'dev-secret-key', 'jwt-secret-key', 'encryption-key', 'staging', 'test', 'password', 'admin']
+SECRET_COMMON = ['secret', 'changeme', 'your-secret-key', 'your-256-bit-secret', 'supersecret', 'super-secret-key', 'secretkey', 'jwtsecret', 'mysecret',
+                 'my-secret-key', 'change-me', 'change_this_secret', 'development', 'default', 'password', 'test', 'notasecret', 'keyboard cat']
 
 
 # ---------------------------------------------------------------------------
@@ -265,12 +279,15 @@ def collect_profile() -> Tuple[dict, dict]:
     min_len    = _ask_int("Minimum password length", default=6, lo=1, hi=64)
     max_len    = _ask_int("Maximum password length", default=20,
                           lo=min_len + 1, hi=128)
+    limit      = _ask_int("How many passwords at most, 0 for all", default=0, lo=0, hi=100_000_000)
     separate   = not _ask_yn("Combine inputs into multi-word passwords?",
                               default_yes=True)
 
     emails = False
     if profile.get('domain'):
         emails = _ask_yn("Generate corporate email address patterns?")
+
+    secrets = _ask_yn("Also generate likely application secrets (JWT keys and the like)?")
 
     merge_raw  = _ask("Merge with an existing wordlist",
                       hint="path to existing .txt file, blank to skip")
@@ -286,6 +303,8 @@ def collect_profile() -> Tuple[dict, dict]:
         'complexity':  complexity,
         'min_len':     min_len,
         'max_len':     max_len,
+        'limit':       limit,
+        'secrets':     secrets,
         'separate':    separate,
         'emails':      emails,
         'merge_file':  merge_file,
@@ -336,6 +355,7 @@ def _print_summary(profile: dict, settings: dict) -> None:
     print()
     lvl = settings['complexity']
     _row("Complexity",   f"{lvl} - {COMPLEXITY_INFO[lvl][0].strip()}")
+    _row("At most",      f"{settings['limit']:,}" if settings['limit'] else '')
     _row("Length",       f"{settings['min_len']}-{settings['max_len']} chars")
     _row("Mode",         "Separate words only" if settings['separate'] else "Combine inputs")
     _row("Email patterns", "yes" if settings.get('emails') else "no")
@@ -448,108 +468,136 @@ def leet_variants(word: str) -> List[str]:
     return [primary, primary.capitalize()]
 
 
-def mutate(words: List[str], complexity: int) -> Set[str]:
-    result: Set[str] = set()
+def likely(categories: Dict[str, List[str]]) -> Iterator[str]:
+    """The passwords to try first where only a few tries are allowed."""
+    def title(word: str) -> str:
+        return word if word[:1].isupper() and not word.isupper() else word.capitalize()
 
-    if complexity >= 1:
-        for w in words:
-            result.update(case_variants(w))
+    own = [title(w) for cat in ('company', 'aliases', 'products', 'location', 'domain') for w in categories.get(cat, [])]
+    now = (datetime.now().month % 12) // 3  # 0 = winter in the north
+    seasons = SEASONS[now:] + SEASONS[:now]
+    names = list(dict.fromkeys(own[:1] + seasons[:1] + CLASSICS[:2] + own[1:] + seasons[1:] + CLASSICS[2:]))
+    founded = categories['years'][0]
+    # Both lists begin with the best, so a good word and a good pattern go before a poor pair of either.
+    pairs = sorted(itertools.product(range(len(LIKELY_PATTERNS)), range(len(names))), key=sum)
+    for pattern, word in pairs:
+        yield LIKELY_PATTERNS[pattern].format(w=names[word], y=_Y0, p=_Y1, yy=_Y0[2:], f=founded)
 
-    if complexity >= 2:
-        for w in words:
-            for base in case_variants(w):
-                for suf in SUFFIXES_SMALL:
-                    result.add(base + suf)
+
+def mutate(words: List[str], level: int) -> Iterator[str]:
+    """What one complexity level adds to the levels below it."""
+    for w in words:
+        if level == 1:
+            yield from case_variants(w)
+        elif level == 2:
             for yr in RECENT_YEARS[-2:]:
-                result.add(w.capitalize() + yr)
-                result.add(w.lower() + yr)
-
-    if complexity >= 3:
-        for w in words:
-            leets = leet_variants(w)
-            result.update(leets)
-            for leet in leets:
+                yield w.capitalize() + yr
+                yield w.lower() + yr
+            for base in case_variants(w):
                 for suf in SUFFIXES_SMALL:
-                    result.add(leet + suf)
-        for w in words:
+                    yield base + suf
+        elif level == 3:
+            for yr in RECENT_YEARS:
+                yield w.capitalize() + yr
+                yield w.lower() + yr
+                yield w.upper() + yr
             for base in case_variants(w):
                 for suf in SUFFIXES_MEDIUM:
-                    result.add(base + suf)
-            for yr in RECENT_YEARS:
-                result.add(w.capitalize() + yr)
-                result.add(w.lower() + yr)
-                result.add(w.upper() + yr)
-
-    if complexity >= 4:
-        for w in words:
+                    yield base + suf
             for leet in leet_variants(w):
-                for suf in SUFFIXES_MEDIUM:
-                    result.add(leet + suf)
-                    result.add(leet.capitalize() + suf)
-        for w in words:
+                yield leet
+                for suf in SUFFIXES_SMALL:
+                    yield leet + suf
+        elif level == 4:
+            for yr in RECENT_YEARS:
+                yield w.capitalize() + yr + '!'
+                yield w.capitalize() + '@' + yr
+                yield w.lower() + yr + '!'
             for base in case_variants(w) + leet_variants(w):
                 for suf in SUFFIXES_LARGE:
-                    result.add(base + suf)
-            for yr in RECENT_YEARS:
-                result.add(w.capitalize() + yr + '!')
-                result.add(w.capitalize() + '@' + yr)
-                result.add(w.lower() + yr + '!')
-
-    if complexity >= 5:
-        for w in words:
-            all_bases = case_variants(w) + leet_variants(w)
+                    yield base + suf
+        elif level == 5:
             for pre in PREFIXES_LARGE:
-                for base in all_bases:
+                for base in case_variants(w) + leet_variants(w):
                     for suf in SUFFIXES_LARGE:
-                        result.add(pre + base + suf)
-
-    return result
+                        yield pre + base + suf
 
 
 # ---------------------------------------------------------------------------
 # Combination engine
 # ---------------------------------------------------------------------------
 
-def combine(word_pool: List[str], years: List[str], complexity: int,
-            separate: bool) -> Set[str]:
-    result: Set[str] = set()
-
-    if separate:
-        return set(word_pool)
-
+def combine(word_pool: List[str], years: List[str], complexity: int) -> Iterator[str]:
     separators = SEPARATORS_SMALL
     if complexity >= 4:
         separators = SEPARATORS_MEDIUM
     if complexity >= 5:
         separators = SEPARATORS_LARGE
 
+    if complexity >= 2:
+        for w in word_pool:
+            for yr in years[-3:] if complexity < 4 else years:
+                for sep in separators[:2]:
+                    yield w.capitalize() + sep + yr
+                    yield w.lower() + sep + yr
+
     if complexity >= 3:
         for a, b in itertools.permutations(word_pool, 2):
             for sep in separators:
-                combo = a + sep + b
-                result.add(combo)
-                result.add(combo.capitalize())
+                yield a + sep + b
+                yield (a + sep + b).capitalize()
                 if complexity >= 4:
-                    result.add(a.capitalize() + sep + b.capitalize())
-                    result.add(a.lower() + sep + b.lower())
-                    result.add(a.upper() + sep + b.upper())
-
-    if complexity >= 2:
-        yr_pool = years[-3:] if complexity < 4 else years
-        for w in word_pool:
-            for yr in yr_pool:
-                for sep in separators[:2]:
-                    result.add(w.capitalize() + sep + yr)
-                    result.add(w.lower() + sep + yr)
+                    yield a.capitalize() + sep + b.capitalize()
+                    yield a.lower() + sep + b.lower()
+                    yield a.upper() + sep + b.upper()
 
     if complexity >= 5:
-        pool = word_pool[:15]
-        for triple in itertools.permutations(pool, 3):
+        for triple in itertools.permutations(word_pool[:15], 3):
             for sep in ['', '_', '-']:
-                result.add(sep.join(triple))
-                result.add(sep.join(w.capitalize() for w in triple))
+                yield sep.join(triple)
+                yield sep.join(w.capitalize() for w in triple)
 
-    return result
+
+def company_years(words: List[str], years: List[str], complexity: int) -> Iterator[str]:
+    for cw in words:
+        for yr in reversed(years):
+            yield cw.capitalize() + yr
+            yield cw.lower() + yr
+            yield cw.upper() + yr
+            yield cw.capitalize() + yr + '!'
+            yield cw.capitalize() + '@' + yr
+            if complexity >= 2:
+                yield cw.capitalize() + yr + '!!'
+                yield cw.lower() + yr + '!'
+                yield leet_primary(cw) + yr
+
+
+def candidates(categories: Dict[str, List[str]], complexity: int, separate: bool) -> Iterator[Tuple[str, Iterable[str]]]:
+    """All passwords in stages, likeliest first. Nothing is built before it is asked for."""
+    pool = list(dict.fromkeys(w for cat, words in categories.items() if cat != 'years' for w in words))
+    years = categories['years']
+    yield "Likeliest passwords", likely(categories)
+    yield "Company and year patterns", company_years(categories.get('company', []) + categories.get('aliases', []), years, complexity)
+    yield "Mutating base words", (p for level in range(1, complexity + 1) for p in mutate(pool, level))
+    if not separate and complexity >= 2:
+        depth = min(complexity, 3 if complexity < 5 else 4)
+        yield "Word combinations", (p for level in range(1, depth + 1) for combo in combine(pool, years, complexity) for p in mutate([combo], level))
+
+
+def app_secrets(categories: Dict[str, List[str]]) -> Iterator[str]:
+    """Keys that applications sign and encrypt with, for tokens and hashes checked offline."""
+    names = list(dict.fromkeys(w.lower() for cat in ('company', 'products', 'aliases', 'domain', 'keywords') for w in categories.get(cat, [])))
+    yield from SECRET_COMMON
+    for tail in ('', '-' + _Y0, '-' + _Y1, '-123', '123', '1', '!'):
+        for name in names:
+            for word in SECRET_WORDS:
+                for joint in (f"{name}-{word}{tail}", f"{word}-{name}{tail}"):
+                    yield joint
+                    yield joint.replace('-', '_')
+                    yield joint.replace('-', '')
+                    yield joint.replace('-', '_').upper()
+    for name in names:
+        yield name
 
 
 # ---------------------------------------------------------------------------
@@ -611,17 +659,12 @@ def _step(n: int, total: int, msg: str, count: int, quiet: bool = False) -> None
 
 def generate(profile: dict, complexity: int, min_len: int, max_len: int,
              separate: bool, output_file: str, emails: bool,
-             quiet: bool = False, merge_file: str = '') -> None:
+             quiet: bool = False, merge_file: str = '', limit: int = 0,
+             secrets: bool = False) -> None:
 
     categories = extract_words(profile)
-
     non_year_cats = {k: v for k, v in categories.items() if k != 'years'}
-    word_pool: List[str] = []
-    for words in non_year_cats.values():
-        word_pool.extend(words)
-    word_pool = list(dict.fromkeys(word_pool))
-
-    years = categories.get('years', RECENT_YEARS)
+    word_pool = list(dict.fromkeys(w for words in non_year_cats.values() for w in words))
 
     if not quiet:
         print(f"\n  {_bold('Base words collected')} : {_cyan(str(len(word_pool)))}")
@@ -643,7 +686,7 @@ def generate(profile: dict, complexity: int, min_len: int, max_len: int,
             note   = f"  {_dim('(file found)' if exists else '(file not found yet — will create)')}"
             print(f"  {_bold('Merge file')}           : {merge_file}{note}")
 
-    if complexity == 5 and not quiet:
+    if complexity == 5 and not limit and not quiet and sys.stdin.isatty():
         print(f"\n  {_yellow('[!]')} Complexity 5 (Massive) may take several minutes and produce millions of entries.")
         confirm = input(f"  {_green('[>]')} Continue? [y/N]: ").strip().lower()
         if confirm not in ('y', 'yes'):
@@ -653,45 +696,28 @@ def generate(profile: dict, complexity: int, min_len: int, max_len: int,
     if not quiet:
         print(f"\n  {_bold('Building wordlist...')}\n")
 
-    total_steps = 4
-    wordset: Set[str] = set()
+    # Read existing wordlist if merging
+    existing: List[str] = []
+    if merge_file and os.path.exists(merge_file):
+        with open(merge_file, 'r', encoding='utf-8', errors='ignore') as f:
+            existing = [ln.rstrip('\n') for ln in f
+                        if ln.strip() and not ln.startswith('#')]
 
-    # Step 1 — mutate individual words
-    wordset.update(mutate(word_pool, complexity))
-    _step(1, total_steps, "Mutating base words", len(wordset), quiet)
-
-    # Step 2 — build combinations and mutate them
-    if not separate and complexity >= 2:
-        combos = combine(word_pool, years, complexity, separate)
-        depth  = min(complexity, 3 if complexity < 5 else 4)
-        wordset.update(mutate(list(combos), depth))
-    _step(2, total_steps, "Building word combinations", len(wordset), quiet)
-
-    # Step 3 — company + year matrix (always included)
-    company_words = categories.get('company', [])
-    alias_words   = categories.get('aliases', [])
-    for cw in company_words + alias_words:
-        for yr in years:
-            wordset.add(cw.capitalize() + yr)
-            wordset.add(cw.lower() + yr)
-            wordset.add(cw.upper() + yr)
-            wordset.add(cw.capitalize() + yr + '!')
-            wordset.add(cw.capitalize() + '@' + yr)
-            if complexity >= 2:
-                wordset.add(cw.capitalize() + yr + '!!')
-                wordset.add(cw.lower() + yr + '!')
-                wordset.add(leet_primary(cw) + yr)
-    _step(3, total_steps, "Applying company/year patterns", len(wordset), quiet)
-
-    # Step 4 — length filter
-    filtered = sorted(w for w in wordset if min_len <= len(w) <= max_len)
-    _step(4, total_steps, f"Filtering to {min_len}-{max_len} chars", len(filtered), quiet)
-
-    # Email patterns
-    email_list: List[str] = []
-    if emails and profile.get('domain'):
-        email_set  = email_patterns(profile, categories)
-        email_list = sorted(email_set)
+    # A dict keeps the order: likeliest first, and the limit cuts the unlikely ones.
+    found: Dict[str, None] = dict.fromkeys(existing)
+    most = len(found) + limit if limit else 0
+    stages = 3 if separate or complexity < 2 else 4
+    for step, (title, words) in enumerate(candidates(categories, complexity, separate), 1):
+        for word in words:
+            if min_len <= len(word) <= max_len:
+                found[word] = None
+                if len(found) == most:
+                    break
+        _step(step, stages, title, len(found), quiet)
+        if most and len(found) >= most:
+            break
+    combined = list(found)
+    new_only = combined[len(dict.fromkeys(existing)):]
 
     # Resolve output destination:
     #   --merge given, no -o  → write back to merge file (in-place)
@@ -702,25 +728,21 @@ def generate(profile: dict, complexity: int, min_len: int, max_len: int,
     else:
         dest = output_file or 'mug_wordlist.txt'
 
-    # Read existing wordlist if merging
-    existing: List[str] = []
-    if merge_file and os.path.exists(merge_file):
-        with open(merge_file, 'r', encoding='utf-8', errors='ignore') as f:
-            existing = [ln.rstrip('\n') for ln in f
-                        if ln.strip() and not ln.startswith('#')]
-
-    # Combine: existing first, then new-only entries (deduped)
-    seen: Set[str] = set(existing)
-    new_only = [w for w in filtered if w not in seen]
-    combined = existing + new_only
-
     with open(dest, 'w', encoding='utf-8', errors='ignore') as f:
-        for word in combined:
-            f.write(word + '\n')
-        if email_list:
-            f.write('\n# --- email patterns ---\n')
-            for e in email_list:
-                f.write(e + '\n')
+        f.writelines(word + '\n' for word in combined)
+
+    # Files of their own: a password list must hold nothing but passwords.
+    stem = os.path.splitext(dest)[0]
+    more_files: List[Tuple[str, str, int]] = []
+    for wanted, name, lines in (
+        (emails and profile.get('domain'), 'emails', sorted(email_patterns(profile, categories)) if emails else []),
+        (secrets, 'secrets', list(dict.fromkeys(app_secrets(categories))) if secrets else []),
+    ):
+        if wanted:
+            path = f"{stem}_{name}.txt"
+            with open(path, 'w', encoding='utf-8') as f:
+                f.writelines(line + '\n' for line in lines)
+            more_files.append((name.capitalize(), path, len(lines)))
 
     size_kb  = os.path.getsize(dest) / 1024
     size_str = f"{size_kb / 1024:.1f} MB" if size_kb > 1024 else f"{size_kb:.1f} KB"
@@ -732,13 +754,15 @@ def generate(profile: dict, complexity: int, min_len: int, max_len: int,
 
     if quiet:
         print(f"{len(combined):,}  {dest}")
+        for _, path, count in more_files:
+            print(f"{count:,}  {path}")
     else:
         print()
         print(f"  {_green('[+]')} {_bold('New passwords added')}  : {_cyan(f'{len(new_only):,}')}")
         if merge_file:
             print(f"  {_green('[+]')} {_bold('Total in file')}       : {_cyan(f'{len(combined):,}')}")
-        if email_list:
-            print(f"  {_green('[+]')} {_bold('Email patterns')}      : {_cyan(str(len(email_list)))}")
+        for name, path, count in more_files:
+            print(f"  {_green('[+]')} {_bold(name)}              : {_cyan(str(count))}  {_yellow(path)}")
         print(f"  {_green('[+]')} {_bold('Output file')}         : "
               f"{_yellow(dest)}  {_dim(f'({size_str}, {verb})')}")
         print(f"\n  {_dim('hashcat:  hashcat -a 0 -m <hash-type> hashes.txt ' + dest)}")
@@ -806,7 +830,11 @@ def main():
     gen.add_argument('--separate', action='store_true',
                      help='Treat each word independently — no combining')
     gen.add_argument('--emails', action='store_true',
-                     help='Generate corporate email patterns (requires --domain)')
+                     help='Also write corporate email patterns to <output>_emails.txt (requires --domain)')
+    gen.add_argument('-n', '--limit', type=int, default=0, metavar='N',
+                     help='Write only the N likeliest passwords (default: all)')
+    gen.add_argument('--secrets', action='store_true',
+                     help='Also write likely application secrets (JWT signing keys and the like) to <output>_secrets.txt')
     gen.add_argument('--merge', metavar='FILE',
                      help='Existing wordlist to merge with — reads it, combines with generated output, dedupes, writes result to -o (or back to FILE if -o not given)')
     gen.add_argument('-q', '--quiet', action='store_true',
@@ -842,9 +870,14 @@ def main():
             emails=settings['emails'],
             quiet=False,
             merge_file=settings['merge_file'],
+            limit=settings['limit'],
+            secrets=settings['secrets'],
         )
 
     elif args.company:
+        if args.limit < 0:
+            print("[!] --limit must not be negative")
+            sys.exit(1)
         if args.min_len >= args.max_len:
             print("[!] --min must be less than --max")
             sys.exit(1)
@@ -881,6 +914,8 @@ def main():
             emails=args.emails,
             quiet=args.quiet,
             merge_file=args.merge or '',
+            limit=args.limit,
+            secrets=args.secrets,
         )
 
     else:

@@ -7,7 +7,7 @@
   |  MUG  |  )
   |       |--'
   '-------'
-  Company-Targeted Wordlist Generator v1.0.0
+  Company-Targeted Wordlist Generator v1.1.0
   github.com/Dibit1234/Mug  |  For authorized testing only
 ```
 
@@ -24,9 +24,12 @@ Corporate password wordlists built from what you know about the target — compa
 - **5 complexity levels** — from a few hundred to millions of candidates
 - **Combination engine** — 2-word and 3-word permutations across all categories
 - **Mutation engine** — leet speak, case variants, year appending, special char suffixes/prefixes
-- **Email pattern generation** — corporate address formats for username enumeration
+- **Likeliest first** — `Acme2026!` before `$@cm3#123`, so the first ten are worth trying where accounts lock
+- **Exact size** (`-n`) — write only the N likeliest
+- **Application secrets** (`--secrets`) — likely JWT signing keys and configuration secrets, in a file of their own
+- **Email pattern generation** — corporate address formats for username enumeration, in a file of their own
 - **Quiet mode** (`-q`) — suppress banner, output only count + filename
-- **Append mode** (`--append`) — add to an existing wordlist
+- **Merge mode** (`--merge`) — add to an existing wordlist
 - **New inputs**: ticker symbol, former names/aliases, phone (area code), ZIP code
 
 ---
@@ -117,7 +120,10 @@ python3 mug.py \
   -c 4 --min 8 --max 20 \
   -o acme_wordlist.txt
 
-# Email patterns for username enumeration
+# The 10,000 likeliest, and likely application secrets in acme_secrets.txt
+python3 mug.py --company AcmeCorp --products CloudSuite -c 5 -n 10000 --secrets -o acme.txt
+
+# Email patterns for username enumeration, written to mug_wordlist_emails.txt
 python3 mug.py --company AcmeCorp --domain acme.com --ceo "John Smith" --emails -c 3
 
 # Separate mode — each word individually, no combining
@@ -176,7 +182,11 @@ generation options:
   --min INT                Minimum password length (default: 6)
   --max INT                Maximum password length (default: 20)
   --separate               Treat each word individually — no combining
-  --emails                 Generate corporate email patterns (requires --domain)
+  -n, --limit N            Write only the N likeliest passwords (default: all)
+  --secrets                Also write likely application secrets (JWT signing keys
+                           and the like) to <output>_secrets.txt
+  --emails                 Also write corporate email patterns to
+                           <output>_emails.txt (requires --domain)
   --merge FILE             Existing wordlist to merge with — reads FILE, combines
                            with generated output, dedupes, writes result to -o
                            (or back to FILE in-place if -o is not given)
@@ -192,7 +202,8 @@ generation options:
 |-----------------|---------------|---------------------------------------------------|
 | Case variants   | acme          | acme, ACME, Acme                                  |
 | Leet speak      | acme          | @cme, @cm3                                        |
-| Year appending  | Acme          | Acme2024, Acme2025, ACME2024!                     |
+| Year appending  | Acme          | this year and the four before: Acme2026, ACME2025!|
+| Common choices  | Acme          | Acme2026!, Winter2026!, Welcome1!                 |
 | Special suffixes| Acme          | Acme!, Acme123, Acme@123, Acme#                   |
 | Combinations    | Acme + Azure  | AcmeAzure, Acme_Azure, Azure_Acme, AcmeAzure2024  |
 | Ticker          | ACME          | ACME2024, Acme!, @cme123                          |
@@ -236,12 +247,12 @@ medusa -U users.txt -P mug_wordlist.txt -h 10.0.0.1 -M ssh
 
   Building wordlist...
 
-    [1/4]  Mutating base words                         1,228  entries
-    [2/4]  Building word combinations                 18,430  entries
-    [3/4]  Applying company/year patterns             18,516  entries
-    [4/4]  Filtering to 8-20 chars                    14,293  kept
+    [1/4]  Likeliest passwords                           290  entries
+    [2/4]  Company and year patterns                     402  entries
+    [3/4]  Mutating base words                         1,846  entries
+    [4/4]  Word combinations                          14,293  entries
 
-  [+] Passwords generated  : 14,293
+  [+] New passwords added  : 14,293
   [+] Output file         : acme_wordlist.txt  (218.4 KB)
 ```
 
